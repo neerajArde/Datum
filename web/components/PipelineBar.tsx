@@ -4,6 +4,7 @@
 // It only DISPLAYS a Run; it doesn't know whether the run is fake (today) or real (backend).
 
 import type { Run, Stage } from "@/lib/types";
+import Button from "./ui/Button";
 import Card from "./ui/Card";
 
 const STAGES: { key: Stage; label: string }[] = [
@@ -14,7 +15,8 @@ const STAGES: { key: Stage; label: string }[] = [
   { key: "assemble", label: "Assemble" },
 ];
 
-export default function PipelineBar({ run }: { run: Run }) {
+// onRetry: shown as a "Try again" button when the run failed (left out when retrying can't work)
+export default function PipelineBar({ run, onRetry }: { run: Run; onRetry?: () => void }) {
   const done = run.status === "done";
   const failed = run.status === "failed";
   const current = run.stage === null ? -1 : STAGES.findIndex((stage) => stage.key === run.stage);
@@ -56,6 +58,13 @@ export default function PipelineBar({ run }: { run: Run }) {
       <p role="status" aria-live="polite" className={`mt-1 text-center text-sm ${failed ? "text-flagged-ink" : "text-soft"}`}>
         {done ? `Done · ${run.detail}` : run.detail}
       </p>
+      {failed && onRetry !== undefined && (
+        <div className="mt-2 flex justify-center">
+          <Button variant="secondary" onClick={onRetry}>
+            Try again
+          </Button>
+        </div>
+      )}
     </Card>
   );
 }

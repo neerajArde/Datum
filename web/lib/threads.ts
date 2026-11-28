@@ -1,11 +1,19 @@
 // lib/threads.ts
 // A thread = one piece of work: its properties, its papers, its run and the decisions made on it.
-// PROTOTYPE: threads live in the browser's memory, so a refresh clears them. With the backend they'll be
-// saved per user in the database, and this shape is roughly what the database will store.
+// For now threads live in the browser's memory, so a refresh clears them (the server keeps the papers).
+// Later (Phase C) they'll be saved per user in a database, and this shape is roughly what it will store.
 
 import type { Paper } from "./papers";
 import type { Run } from "./types";
 import type { Decisions } from "./review";
+import type { Suggestion } from "./api";
+
+// the "which properties do these papers report?" list under the Properties box
+export type Suggestions =
+  | { status: "idle" } //                           not asked yet (or the papers changed since)
+  | { status: "loading" }
+  | { status: "done"; items: Suggestion[] }
+  | { status: "failed"; error: string };
 
 export type Thread = {
   id: string;
@@ -16,6 +24,7 @@ export type Thread = {
   run: Run | null;
   decisions: Decisions;
   extractedWith: string | null; // fingerprint of the inputs used for the last run (see inputsKey)
+  suggestions: Suggestions;
 };
 
 // a change to one thread: either the new fields, or a function of the current thread
@@ -23,7 +32,7 @@ export type Thread = {
 export type ThreadPatch = Partial<Thread> | ((thread: Thread) => Partial<Thread>);
 
 export function newThread(id: string): Thread {
-  return { id, title: "New thread", autoTitle: true, properties: "", papers: [], run: null, decisions: {}, extractedWith: null };
+  return { id, title: "New thread", autoTitle: true, properties: "", papers: [], run: null, decisions: {}, extractedWith: null, suggestions: { status: "idle" } };
 }
 
 // The default name follows the papers: "Inal_2017_Nat_Commun", or "Inal_2017_Nat_Commun + 2 more"
