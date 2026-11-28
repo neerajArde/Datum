@@ -10,7 +10,7 @@
 
 import { useState } from "react";
 import type { Status } from "@/lib/types";
-import type { Paper } from "@/lib/papers";
+import { allUploaded, type Paper } from "@/lib/papers";
 import { isRunning, isStale, type Thread, type ThreadPatch } from "@/lib/threads";
 import type { Decision, Decisions } from "@/lib/review";
 import TriageBar from "./TriageBar";
@@ -25,11 +25,13 @@ import Card from "./ui/Card";
 type Props = {
   thread: Thread; //                               this thread's data, owned by ThreadsShell
   onChange: (patch: ThreadPatch) => void; //        change this thread (decisions, properties)
-  onPapersChange: (papers: Paper[]) => void; //    papers also update the automatic title, so they get their own callback
+  onPapersChange: (papers: Paper[]) => void; //    papers also update the title and get uploaded, so they get their own callback
+  onRetryUpload: (paper: Paper) => void; //         try a failed upload again
+  onSuggest: () => void; //                        ask the server which properties the papers report
   onExtract: () => void; //                        start a run for this thread
 };
 
-export default function Workspace({ thread, onChange, onPapersChange, onExtract }: Props) {
+export default function Workspace({ thread, onChange, onPapersChange, onRetryUpload, onSuggest, onExtract }: Props) {
   // The thread's DATA (papers, run, decisions) comes in as props from ThreadsShell.
   // Only screen state that doesn't need saving lives here:
   // STATE: the review queue (row ids to go through) and where we are in it. null = no review running.
@@ -87,19 +89,35 @@ export default function Workspace({ thread, onChange, onPapersChange, onExtract 
         papers={thread.papers}
         onPropertiesChange={(properties) => onChange({ properties })}
         onPapersChange={onPapersChange}
+        onRetryUpload={onRetryUpload}
+        suggestions={thread.suggestions}
+        onSuggest={onSuggest}
         onExtract={extract}
         busy={running}
         stale={isStale(thread)}
       />
 
-      {/* progress, from the moment Extract is clicked */}
-      {run !== null && <PipelineBar run={run} />}
+      {/* progress, from the moment Extract is clicked. Retry only makes sense if the papers are still there */}
+      {run !== null && <PipelineBar run={run} onRetry={allUploaded(thread.papers) ? extract : undefined} />}
+
+      {/* some parts of the papers couldn't be read (the rest of the results are still fine) */}
+      {run?.status === "done" && run.failures.length > 0 && (
+        <details className="rounded-lg border border-review-line bg-review-bg px-4 py-3 text-sm text-review-ink">
+          <summary className="cursor-pointer">
+            {run.failures.length} {run.failures.length === 1 ? "part" : "parts"} of your papers couldn&apos;t be read, so values there may be
+            missing
+          </summary>
+          <ul className="mt-2 list-disc space-y-1 pl-5">
+            {run.failures.map((failure) => (
+              <li key={failure}>{failure}</li>
+            ))}
+          </ul>
+        </details>
+      )}
 
       {/* everything below appears once the run is done */}
       {run?.status === "done" && (
         <>
-          <p className="text-sm text-soft">Showing sample results. The real extraction arrives with the backend.</p>
-
           {/* the fast path first: most researchers just want the table */}
           <ExportBar rows={rows} decisions={decisions} includeReview={includeReview} onIncludeReviewChange={setIncludeReview} />
 

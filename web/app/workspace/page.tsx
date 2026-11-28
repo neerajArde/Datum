@@ -1,11 +1,10 @@
 // app/workspace/page.tsx
 // The app, at the URL "/workspace".
-// No "use client": this is a SERVER component. It hands the sample rows to ThreadsShell,
-// which runs the whole app in the browser.
+// No "use client": this is a SERVER component. It just places ThreadsShell, which runs the whole app
+// in the browser and talks to the Datum backend (see lib/api.ts).
 
 import ThreadsShell from "@/components/ThreadsShell";
-import { demoRows, sampleRows } from "@/lib/sample-rows";
 
 export default function WorkspacePage() {
-  return <ThreadsShell sampleRows={[...sampleRows, ...demoRows]} />;
+  return <ThreadsShell />;
 }

@@ -17,7 +17,9 @@ Built at HackPSU Fall 2026 by team **Ground Truth**.
 ```
 engine/        the core, in Python: read PDFs, filter, extract with AI, verify, build the table
   tests/       engine tests (fake AI, no keys needed)
-web/           Datum v2 frontend: Next.js + React + TypeScript (in progress, sample data for now)
+api/           Datum v2 backend: FastAPI server the website talks to (upload, runs, progress)
+  tests/       API tests (fake AI, no keys needed)
+web/           Datum v2 frontend: Next.js + React + TypeScript
 app.py, ui.py, threads.py   Datum v1: the Streamlit app (live until v2 replaces it)
 tests/         tests for the v1 app's saved threads
 docs/          the v1 landing page (GitHub Pages)
@@ -40,7 +42,25 @@ PDFs → 1 Ingest → 2 Filter + chunk → 3 Extract (parallel) → 4 Verify →
 
 Answers are cached by paper content (`engine/cache.py`), so re-running a paper is instant and makes no API calls.
 
-## Run it
+## Run Datum v2 (website + API)
+
+Two terminals, both started from the repo root:
+
+```bash
+# terminal 1: the API, on http://localhost:8000 (try every endpoint at /docs)
+pip install -r requirements.txt
+uvicorn api.main:app --reload --port 8000
+
+# terminal 2: the website, on http://localhost:3000
+cd web
+npm install
+npm run dev
+```
+
+The API reads the AI keys from environment variables or `.streamlit/secrets.toml` (same names as below).
+The website finds the API through `NEXT_PUBLIC_API_URL` (default `http://localhost:8000`; see `web/.env.example`).
+
+## Run Datum v1 (Streamlit)
 
 ```bash
 pip install -r requirements.txt
@@ -60,7 +80,7 @@ On Streamlit Community Cloud, put the same keys in the app's **Secrets**.
 ## Tests
 
 ```bash
-python -m pytest -q          # from the repo root: engine + v1 tests
+python -m pytest -q          # from the repo root: engine + API + v1 tests
 cd web && npm run lint && npm run build   # frontend checks
 ```
 

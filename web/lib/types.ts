@@ -43,4 +43,5 @@ export type Run = {
   stage: Stage | null; // current stage while running; null before it starts
   detail: string; // e.g. "Extracting values · 2 of 3 parts"
   rows: Row[]; // filled in when status is "done"
+  failures: string[]; // parts of papers that couldn't be read, in plain English
 };

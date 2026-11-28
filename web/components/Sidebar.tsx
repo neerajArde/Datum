@@ -75,10 +75,12 @@ function ThreadItem(props: {
   const subtitle = isRunning(thread)
     ? "Extracting…"
     : thread.run?.status === "done"
-      ? `${thread.run.rows.length} values`
-      : thread.papers.length > 0
-        ? `${thread.papers.length} ${thread.papers.length === 1 ? "paper" : "papers"}`
-        : "Empty";
+      ? `${thread.run.rows.length} ${thread.run.rows.length === 1 ? "value" : "values"}`
+      : thread.run?.status === "failed"
+        ? "Run failed"
+        : thread.papers.length > 0
+          ? `${thread.papers.length} ${thread.papers.length === 1 ? "paper" : "papers"}`
+          : "Empty";
 
   if (renaming) {
     return (

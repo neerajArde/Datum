@@ -31,7 +31,10 @@ export default function ExportBar({ rows, decisions, includeReview, onIncludeRev
     <Card as="section" className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
       <div className="space-y-1 text-sm">
         <p className="text-ink">
-          <span className="font-semibold">{summary.included} values</span> in your download
+          <span className="font-semibold">
+            {summary.included} {summary.included === 1 ? "value" : "values"}
+          </span>{" "}
+          in your download
           {summary.reviewLeftOut > 0 && (
             <>
               {" · "}
