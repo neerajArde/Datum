@@ -6,5 +6,4 @@ __pycache__/
 .datum_cache/
 .datum_threads/
 .venv/
-.agents/
-.claude/
+.datum_api/
