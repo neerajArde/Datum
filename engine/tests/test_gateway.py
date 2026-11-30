@@ -449,3 +449,176 @@ def test_a_cut_off_answer_says_so():
     with pytest.raises(providers.BadOutputError) as caught:
         providers.ask(router, "=== PAGE 4 ===\nsome text")
     assert "cut off at Short's output limit (256 tokens)" in str(caught.value)
+
+
+# ---------------- whole-pdf mode (gemini reads the entire paper in one call) ----------------
+from engine.tests.test_engine import PAGE_2_ROWS, PAGE_3_ROWS
+
+
+def pdf_engine(name="Gemini", seen=None, fail=None):
+    # a fake engine that reads whole pdfs: answers with every row of the fixture paper at once
+    def call(prompt, pdf_bytes=None):
+        if seen is not None:
+            seen.append(pdf_bytes)
+        if fail is not None:
+            raise fail
+        return json.dumps({"rows": PAGE_2_ROWS + PAGE_3_ROWS}), {"tokens_in": 1200, "tokens_out": 900}
+
+    item = provider(name, call)
+    item["reads_pdf"] = True
+    return item
+
+
+def test_gemini_is_set_up_to_read_whole_pdfs_within_its_free_limits():
+    found, _ = providers.build_providers(lambda name: {"GEMINI_API_KEY": "k"}.get(name, ""))
+    [gemini] = found
+    assert gemini["reads_pdf"] is True
+    assert gemini["model"] == "gemini-3.5-flash-lite"
+    assert gemini["rpm"] == 15 and gemini["tpm"] == 250000
+    assert gemini["daily_limit"] == 500 and gemini["daily_unit"] == "requests"
+    off, _ = providers.build_providers(lambda name: {"GEMINI_API_KEY": "k", "DATUM_WHOLE_PDF": "0"}.get(name, ""))
+    assert off[0]["reads_pdf"] is False
+
+
+def test_whole_paper_in_one_call(paper):
+    seen = []
+    text_calls = []
+
+    def text_engine(prompt):
+        text_calls.append(prompt)
+        return fake_answer(prompt)
+
+    result = pipeline.run([paper], PROPERTIES, [pdf_engine(seen=seen), provider("Groq", text_engine)], use_cache=False)
+    assert len(seen) == 1 and seen[0] == paper["bytes"]  # the actual pdf, once
+    assert text_calls == []  # no text chunks needed
+    assert result["stats"]["calls_by_provider"] == {"Gemini": 1, "Groq": 0}
+    assert result["stats"]["papers_whole_pdf"] == 1
+    assert result["stats"]["pages_sent"] == result["stats"]["pages_total"]
+    # the same plain-code checks still run on every value
+    statuses = {(row["material"], row["value"]): row["status"] for row in result["rows"]}
+    assert statuses[("EG-P (Our result)", "100")] == "verified"
+    assert statuses[("Crys-P", "520")] == "flagged"  # the hallucinated value is still caught
+
+
+def test_whole_pdf_falls_back_to_text_chunks_when_gemini_fails(paper):
+    text_calls = []
+
+    def text_engine(prompt):
+        text_calls.append(prompt)
+        return fake_answer(prompt)
+
+    busy = FakeHttpError(429)
+    result = pipeline.run([paper], PROPERTIES, [pdf_engine(fail=busy), provider("Groq", text_engine)], use_cache=False)
+    assert len(text_calls) >= 1  # the paper was still read, the old way
+    assert any(row["value"] == "100" for row in result["rows"])
+    assert result["failures"] == []
+
+
+def test_gemini_daily_request_allowance_then_text_mode(tmp_path):
+    papers = []
+    for number in range(3):
+        pdf = build_fixture()
+        papers.append({"name": "paper" + str(number) + ".pdf", "bytes": pdf})
+    seen = []
+    engine = pdf_engine(seen=seen)
+    engine["daily_limit"] = 2
+    engine["daily_unit"] = "requests"
+    engine["daily_price"] = (0.0, 0.0)
+    engine["daily_per_call"] = 1.0
+    text_calls = []
+
+    def text_engine(prompt):
+        text_calls.append(prompt)
+        return fake_answer(prompt)
+
+    result = pipeline.run(papers, PROPERTIES, [engine, provider("Groq", text_engine)], workers=1, use_cache=False)
+    assert len(seen) == 2  # gemini read 2 papers whole...
+    assert len(text_calls) >= 1  # ...and the third was read as text chunks
+    assert "daily allowance used" in result["stats"]["disabled_providers"]["Gemini"]
+    assert "midnight" in result["stats"]["disabled_providers"]["Gemini"] or "UTC" in result["stats"]["disabled_providers"]["Gemini"]
+
+
+def test_suggestions_dont_spend_geminis_daily_allowance(paper):
+    from engine import suggest
+
+    seen = []
+
+    def text_engine(prompt):
+        return json.dumps({"rows": [{"property": "electrical conductivity", "unit": "S/cm"}]})
+
+    found = suggest.suggest({"p.pdf": paper["bytes"]}, [pdf_engine(seen=seen), provider("Groq", text_engine)], use_cache=False)
+    assert seen == []
+    assert found["items"][0]["name"] == "electrical conductivity"
+
+
+def test_gemini_gets_the_pdf_through_litellm():
+    # litellm's gemini path, pointed at a fake google server: the pdf must arrive as a pdf part
+    seen = {}
+
+    class FakeGoogle(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("content-length", 0))
+            seen["path"] = self.path
+            seen["body"] = json.loads(self.rfile.read(length))
+            body = {
+                "candidates": [{"content": {"parts": [{"text": '{"rows": []}'}], "role": "model"}, "finishReason": "STOP", "index": 0}],
+                "usageMetadata": {"promptTokenCount": 1900, "candidatesTokenCount": 120, "totalTokenCount": 2020},
+            }
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        call = providers.make_call("gemini/gemini-3.8-flash", "k", True, {"api_base": "http://127.0.0.1:" + str(server.server_address[1])})
+        text, info = call("extract these", b"%PDF-1.4 tiny")
+    finally:
+        server.shutdown()
+    assert seen["path"] == "/models/gemini-3.8-flash:generateContent"
+    parts = seen["body"]["contents"][0]["parts"]
+    assert parts[0]["text"] == "extract these"
+    assert parts[1]["inline_data"]["mime_type"] == "application/pdf"
+    assert info["tokens_in"] == 1900 and info["finish_reason"] == "stop"
+
+
+# ---------------- whole-pdf timeouts (real run, nov 29: 300 s, gemini timed out 4 times) ----------------
+def test_slow_gemini_costs_one_try_then_text_mode(paper):
+    tries = []
+
+    class Timeout(Exception):
+        status_code = 408
+
+    def slow_gemini(prompt, pdf_bytes=None):
+        tries.append(1)
+        raise Timeout("Request timed out")
+
+    engine = provider("Gemini", slow_gemini)
+    engine["reads_pdf"] = True
+    result = pipeline.run([paper], PROPERTIES, [engine, provider("Groq", fake_answer)], use_cache=False)
+    assert len(tries) == providers.PDF_ROUNDS == 1  # not 4-5 tries
+    assert any(row["value"] == "100" for row in result["rows"])  # text mode still read the paper
+
+
+def test_whole_pdf_calls_get_a_longer_timeout_and_gemini_thinks_less():
+    found, _ = providers.build_providers(lambda name: {"GEMINI_API_KEY": "k"}.get(name, ""))
+    seen = {}
+
+    def fake_completion(**settings):
+        seen.update(settings)
+        raise RuntimeError("stop here")
+
+    import litellm
+    original = litellm.completion
+    litellm.completion = fake_completion
+    try:
+        with pytest.raises(RuntimeError):
+            found[0]["call"]("extract", b"%PDF-1.4")
+    finally:
+        litellm.completion = original
+    assert seen["timeout"] == providers.PDF_REQUEST_TIMEOUT_SECONDS >= 120
+    assert seen["reasoning_effort"] == "low"

@@ -21,6 +21,7 @@
 #
 # every call is timed and logged with its tokens, so the app can show exactly where time went.
 
+import base64
 import json
 import os
 import re
@@ -32,7 +33,9 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 # (or streamlit secret) of the same name, without touching code.
 DEFAULT_MODELS = {
     "CEREBRAS_MODEL": "gpt-oss-120b",
-    "GEMINI_MODEL": "gemini-3.8-flash",
+    # flash-lite: reads a whole 7-page paper in ~6 s. the full 3.8 / 3.7 flash models were
+    # overloaded on the free tier ("503 high demand") when we tested them (nov 29)
+    "GEMINI_MODEL": "gemini-3.5-flash-lite",
     "GROQ_MODEL": "openai/gpt-oss-120b",
     "CLAUDE_MODEL": "claude-haiku-5-5",
     "OPENAI_MODEL": "gpt-5-mini",
@@ -60,6 +63,12 @@ CLOUDFLARE_NEURONS_PER_TOKEN = {
 
 # healthy calls take 1-5 s, so anything past this is a stuck call
 REQUEST_TIMEOUT_SECONDS = 45
+# a WHOLE paper in one call takes much longer (the model reads every page, then writes every row).
+# 45 s cut gemini off on a 7-page paper 4 times in a row (real run, nov 29)
+PDF_REQUEST_TIMEOUT_SECONDS = 150
+# whole-pdf mode tries ONCE, then the paper is read as text chunks instead. a whole paper that timed out
+# would most likely time out again, and the fallback works, so one try caps the worst-case extra wait
+PDF_ROUNDS = 1
 
 # if the provider we asked hasnt answered after this long, start the next one too
 # (healthy cerebras / groq calls take about 1 s)
@@ -212,7 +221,13 @@ RECIPES = [
     # cloudflare: free daily allowance in neurons (see above), 300 requests a minute for free-tier
     # text models (developers.cloudflare.com/workers-ai/platform/limits). it sends no token-limit headers
     {"name": "Cloudflare", "key": "CLOUDFLARE_API_TOKEN", "model_setting": "CLOUDFLARE_MODEL", "prefix": "openai/", "api_base": CLOUDFLARE_URL, "json_mode": False, "rpm": 300, "tpm": None},
-    {"name": "Gemini", "key": "GEMINI_API_KEY", "model_setting": "GEMINI_MODEL", "prefix": "gemini/", "json_mode": True, "rpm": None, "tpm": None},
+    # gemini reads whole pdfs (it SEES the pages, 258 tokens a page), so it gets whole papers in one call.
+    # free tier limits for gemini 3.5 flash lite, read from your ai studio rate-limit page (nov 2026):
+    # 15 requests a minute, 250k input tokens a minute, 500 requests a DAY (resets at midnight pacific).
+    # if you switch GEMINI_MODEL, set GEMINI_RPM / GEMINI_TPM / GEMINI_RPD to that model's limits
+    # (e.g. gemini-3.8-flash: 5 / 250000 / 20)
+    {"name": "Gemini", "key": "GEMINI_API_KEY", "model_setting": "GEMINI_MODEL", "prefix": "gemini/", "json_mode": True, "rpm": 15, "tpm": 250000,
+     "reads_pdf": True, "requests_per_day": 500, "day_starts_utc_offset": -8},
 ]
 
 
@@ -231,12 +246,22 @@ def make_call(model, api_key, json_mode, extra_settings=None):
 
     litellm.suppress_debug_info = True  # no "give feedback" banners in our logs
 
-    def call(prompt):
+    def call(prompt, pdf_bytes=None):
         settings = {}
         settings["model"] = model
         settings["api_key"] = api_key
-        settings["messages"] = [{"role": "user", "content": prompt}]
+        if pdf_bytes is None:
+            settings["messages"] = [{"role": "user", "content": prompt}]
+        else:
+            # whole-pdf mode: the instructions + the pdf itself, so the model can SEE the tables
+            pdf_text = "data:application/pdf;base64," + base64.b64encode(pdf_bytes).decode("ascii")
+            content = []
+            content.append({"type": "text", "text": prompt})
+            content.append({"type": "file", "file": {"file_data": pdf_text}})
+            settings["messages"] = [{"role": "user", "content": content}]
         settings["timeout"] = REQUEST_TIMEOUT_SECONDS
+        if pdf_bytes is not None:
+            settings["timeout"] = PDF_REQUEST_TIMEOUT_SECONDS  # a whole paper takes longer than a chunk
         # OUR router owns retries. without these two lines litellm (and the openai sdk under it)
         # quietly retry rate limits by themselves: we measured 3 requests and 14 s for ONE call
         settings["num_retries"] = 0
@@ -290,6 +315,10 @@ def build_providers(get_secret):
             extra["reasoning_effort"] = effort
         if name == "Claude":
             extra["max_tokens"] = 8192  # anthropic requires an answer length limit
+        if name == "Gemini":
+            # gemini "thinks" before answering, and on a whole paper that thinking is most of the wait.
+            # reading values off pages doesn't need deep thinking: low by default (GEMINI_REASONING_EFFORT to change)
+            extra["reasoning_effort"] = get_secret("GEMINI_REASONING_EFFORT") or "low"
         if recipe.get("api_base"):
             extra["api_base"] = recipe["api_base"]
         if name == "Cloudflare":
@@ -321,6 +350,16 @@ def build_providers(get_secret):
         provider["daily_limit"] = None
         provider["daily_unit"] = "tokens"
         provider["daily_price"] = (1.0, 1.0)
+        provider["daily_per_call"] = 0.0
+        provider["day_starts_utc_offset"] = recipe.get("day_starts_utc_offset", 0)
+        # whole-pdf mode. DATUM_WHOLE_PDF=0 switches it off (gemini then reads text chunks like the others)
+        provider["reads_pdf"] = bool(recipe.get("reads_pdf")) and get_secret("DATUM_WHOLE_PDF") != "0"
+        requests_per_day = to_number(get_secret(name.upper() + "_RPD")) or recipe.get("requests_per_day")
+        if requests_per_day:
+            provider["daily_limit"] = requests_per_day
+            provider["daily_unit"] = "requests"
+            provider["daily_price"] = (0.0, 0.0)
+            provider["daily_per_call"] = 1.0
         tokens_per_day = to_number(get_secret(name.upper() + "_TPD"))
         if tokens_per_day:
             provider["daily_limit"] = tokens_per_day
@@ -421,31 +460,35 @@ class Budget:
 
 # a daily allowance (like cloudflare's 10,000 free neurons a day): a simple counter that
 # starts over at midnight UTC. unlike the bucket it doesn't trickle back: once it's spent, it's spent
-def utc_day():
-    return time.strftime("%Y-%m-%d", time.gmtime(time.time()))
+# offset_hours: where the provider's "day" starts. cloudflare: midnight UTC (0).
+# google: midnight pacific (-8; an hour off in summer time, which only matters near midnight)
+def utc_day(offset_hours=0):
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + offset_hours * 3600))
 
 
-def seconds_until_utc_midnight():
-    now = time.time()
+def seconds_until_utc_midnight(offset_hours=0):
+    now = time.time() + offset_hours * 3600
     return 86400 - (now % 86400)
 
 
 class DailyBudget:
-    def __init__(self, limit, unit, price):
+    def __init__(self, limit, unit, price, per_call=0.0, offset_hours=0):
         self.limit = float(limit)
-        self.unit = unit            # "neurons" or "tokens", for the report
+        self.unit = unit            # "neurons", "tokens" or "requests", for the report
         self.price = price          # (units per input token, units per output token)
+        self.per_call = per_call    # units every call costs no matter its size (1 for "requests per day")
+        self.offset_hours = offset_hours
         self.used = 0.0
-        self.day = utc_day()
+        self.day = utc_day(offset_hours)
 
     def check_day(self):
-        today = utc_day()
+        today = utc_day(self.offset_hours)
         if today != self.day:
             self.day = today
             self.used = 0.0
 
     def cost(self, tokens_in, tokens_out):
-        return tokens_in * self.price[0] + tokens_out * self.price[1]
+        return self.per_call + tokens_in * self.price[0] + tokens_out * self.price[1]
 
     def left(self):
         self.check_day()
@@ -456,7 +499,8 @@ class DailyBudget:
         self.used = self.used + amount
 
     def describe(self):
-        return f"daily allowance used ({int(self.used):,} of {int(self.limit):,} {self.unit} today, resets at 00:00 UTC)"
+        when = "00:00 UTC" if self.offset_hours == 0 else "midnight Pacific"
+        return f"daily allowance used ({int(self.used):,} of {int(self.limit):,} {self.unit} today, resets at {when})"
 
 
 # ---------------------------------------------------------
@@ -510,7 +554,13 @@ def new_router(providers, gateway=None):
             if name not in gateway["daily"]:
                 daily = None
                 if provider.get("daily_limit"):
-                    daily = DailyBudget(provider["daily_limit"], provider.get("daily_unit", "tokens"), provider.get("daily_price", (1.0, 1.0)))
+                    daily = DailyBudget(
+                        provider["daily_limit"],
+                        provider.get("daily_unit", "tokens"),
+                        provider.get("daily_price", (1.0, 1.0)),
+                        provider.get("daily_per_call", 0.0),
+                        provider.get("day_starts_utc_offset", 0),
+                    )
                 gateway["daily"][name] = daily
     return router
 
@@ -592,7 +642,7 @@ def daily_has_room(router, name, tokens):
         # not enough left for a call, and no call still in flight whose guessed cost might be
         # refunded: the allowance is used up for today
         router["disabled"][name] = daily.describe()
-        router["disabled_until"][name] = time.time() + seconds_until_utc_midnight()
+        router["disabled_until"][name] = time.time() + seconds_until_utc_midnight(daily.offset_hours)
     return False
 
 
@@ -717,14 +767,17 @@ def split_answer(payload):
     return payload, None
 
 
-def timed_call(router, provider, prompt, wait):
+def timed_call(router, provider, prompt, wait, attachment=None):
     # runs in a background thread. never raises: returns what happened + how long it took
     name = provider["name"]
     if wait > 0:
         time.sleep(wait)  # waiting for room in the budget
     start = time.time()
     try:
-        result = ("ok", provider["call"](prompt))
+        if attachment is None:
+            result = ("ok", provider["call"](prompt))
+        else:
+            result = ("ok", provider["call"](prompt, attachment))
     except Exception as error:
         result = ("error", error)
     finally:
@@ -734,11 +787,12 @@ def timed_call(router, provider, prompt, wait):
     return result, seconds, wait
 
 
-def race(router, prompt, skip=None):
+def race(router, prompt, skip=None, attachment=None, extra_tokens=0):
     # one round: ask the best ready provider; if it is slow, also ask the next one.
     # returns (rows, name) for the first good answer, or None if everyone failed.
     # raises BadOutputError the moment any engine gives an unreadable answer.
-    tokens = estimate_tokens(prompt)
+    # attachment: a whole pdf (whole-pdf mode); extra_tokens: what it costs (258 a page for gemini)
+    tokens = estimate_tokens(prompt) + extra_tokens
     queue = ready_providers(router, skip, tokens)
     if len(queue) == 0:
         return None, []
@@ -757,7 +811,7 @@ def race(router, prompt, skip=None):
             if is_hedge:
                 with router["lock"]:
                     router["hedges"] = router["hedges"] + 1
-            running[pool.submit(timed_call, router, provider, prompt, wait)] = provider
+            running[pool.submit(timed_call, router, provider, prompt, wait, attachment)] = provider
             return
 
     start_next(is_hedge=False)
@@ -826,20 +880,21 @@ def race(router, prompt, skip=None):
     return None, errors
 
 
-def ask(router, prompt, skip=None):
+def ask(router, prompt, skip=None, attachment=None, extra_tokens=0, rounds=ROUNDS):
     # skip: engines NOT to use for this prompt (e.g. one that already gave an unreadable answer)
+    # rounds: how many times to go around before giving up (whole-pdf mode gives up sooner: it has a fallback)
     # returns (rows, provider name). raises BadOutputError or AllProvidersFailed
     errors = []
 
-    for round_number in range(ROUNDS):
-        answer, round_errors = race(router, prompt, skip)
+    for round_number in range(rounds):
+        answer, round_errors = race(router, prompt, skip, attachment, extra_tokens)
         errors = errors + round_errors
         if answer is not None:
             return answer
 
         if everyone_disabled(router):
             break
-        if round_number < ROUNDS - 1:
+        if round_number < rounds - 1:
             time.sleep(seconds_until_someone_is_ready(router))
 
     if len(errors) == 0:
