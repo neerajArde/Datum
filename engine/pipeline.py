@@ -10,9 +10,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import cache
-from .ingest import fingerprint, make_chunks, property_words, read_pages, split_chunk
+from .ingest import can_split, fingerprint, make_chunks, property_words, read_pages, split_chunk, split_page
 from .prompt import build_prompt
-from .providers import AllProvidersFailed, BadOutputError, ask, new_router
+from .providers import AllProvidersFailed, BadOutputError, ask, live_providers, new_router
 from .schema import clean_llm_row
 from .text_tools import normalize
 from .verify import verify_row
@@ -37,15 +37,21 @@ def extract_chunk(router, chunk, target_properties, skip=None):
         # an unreadable answer has two possible causes:
         #   1. the chunk had too much in it and the answer got cut off -> split it
         #   2. that engine just struggles with this text -> give it to a DIFFERENT engine
-        if len(chunk["blocks"]) > 1:
-            left, right = split_chunk(chunk)
+        if can_split(chunk):
+            # several pages: split between pages. one big page (a long table): split the page itself
+            if len(chunk["blocks"]) > 1:
+                left, right = split_chunk(chunk)
+            else:
+                left, right = split_page(chunk)
             left_rows, left_failures = extract_chunk(router, left, target_properties)
             right_rows, right_failures = extract_chunk(router, right, target_properties)
             return left_rows + right_rows, left_failures + right_failures
 
         tried = set(skip or [])
         tried.add(getattr(error, "provider", ""))
-        if len(tried) < len(router["providers"]):
+        # only count engines that can really answer right now (not dead keys, not out of credits)
+        others = [name for name in live_providers(router) if name not in tried]
+        if len(others) > 0:
             return extract_chunk(router, chunk, target_properties, tried)
         return [], [failure(chunk, "unreadable answer from every engine: " + str(error))]
     except AllProvidersFailed as error:

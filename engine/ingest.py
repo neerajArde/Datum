@@ -134,6 +134,33 @@ def split_chunk(chunk):
     return left, right
 
 
+# a single page smaller than this isn't split any further
+MIN_SPLIT_CHARS = 1500
+
+
+def can_split(chunk):
+    if len(chunk["blocks"]) > 1:
+        return True
+    return len(chunk["blocks"][0]["text"]) >= MIN_SPLIT_CHARS
+
+
+def split_page(chunk):
+    # a chunk that is ONE page (often a big table) whose answer got cut off:
+    # cut the page's lines in half. both halves keep the page marker, so page numbers stay right
+    block = chunk["blocks"][0]
+    lines = block["text"].split("\n")
+    marker = lines[0]  # "=== PAGE 4 ==="
+    body = lines[1:]
+    middle = len(body) // 2
+    left = {}
+    left["page"] = block["page"]
+    left["text"] = marker + "\n" + "\n".join(body[:middle]) + "\n"
+    right = {}
+    right["page"] = block["page"]
+    right["text"] = marker + "\n" + "\n".join(body[middle:]) + "\n"
+    return chunk_from_blocks([left]), chunk_from_blocks([right])
+
+
 def make_chunks(pages, words, filter_pages):
     # returns (chunks, number of pages we kept)
     chunks = []
