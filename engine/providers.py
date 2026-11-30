@@ -52,6 +52,7 @@ CLOUDFLARE_URL = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/
 # price per token, in neurons, from developers.cloudflare.com/workers-ai/platform/pricing (checked nov 2026).
 # (input, output). a model missing here gets no daily budget: set CLOUDFLARE_DAILY_PRICE to add one.
 CLOUDFLARE_FREE_NEURONS_PER_DAY = 10000
+CLOUDFLARE_MAX_TOKENS = 16000
 CLOUDFLARE_NEURONS_PER_TOKEN = {
     "@cf/openai/gpt-oss-120b": (0.031818, 0.068182),
     "@cf/openai/gpt-oss-20b": (0.018182, 0.027273),
@@ -252,6 +253,8 @@ def make_call(model, api_key, json_mode, extra_settings=None):
         text = response.choices[0].message.content or ""
 
         info = {}
+        # "stop" = the model finished. "length" = it hit the output limit and was CUT OFF mid-answer
+        info["finish_reason"] = getattr(response.choices[0], "finish_reason", None)
         usage = getattr(response, "usage", None)
         info["tokens_in"] = getattr(usage, "prompt_tokens", None)
         info["tokens_out"] = getattr(usage, "completion_tokens", None)
@@ -295,6 +298,9 @@ def build_providers(get_secret):
                 notes.append(name + ": no CLOUDFLARE_ACCOUNT_ID set (it's part of cloudflare's address)")
                 continue
             extra["api_base"] = CLOUDFLARE_URL.format(account_id=account_id)
+            # cloudflare's default answer limit is only 256 tokens (its gpt-oss-120b model page), and
+            # gpt-oss spends part of that on hidden "thinking". without this, every table gets cut off
+            extra["max_tokens"] = CLOUDFLARE_MAX_TOKENS
 
         try:
             call = make_call(recipe["prefix"] + model, key, recipe["json_mode"], extra)
@@ -515,16 +521,17 @@ def short_reason(error):
     code = getattr(error, "status_code", None)
     if code is None:
         code = getattr(error, "code", None)
-    if code == 429 or "resource_exhausted" in message or "rate" in message:
+    # the clear codes first: a "payment required" message can contain words like "rate"
+    if code == 401 or code == 403:
+        return "key rejected (" + str(code) + ")"
+    if code == 402:
+        return "out of credits (402)"
+    if code == 429 or "resource_exhausted" in message or "rate limit" in message:
         return "rate limited (429)"
     if code in [500, 502, 503, 529] or "unavailable" in message or "overloaded" in message:
         return "busy (" + str(code) + ")"
     if code in [408, 504] or "timeout" in message or "timed out" in message or "deadline" in message:
         return "timed out"
-    if code == 401 or code == 403:
-        return "key rejected (" + str(code) + ")"
-    if code == 402:
-        return "out of credits (402)"
     if isinstance(code, int):
         return "error (" + str(code) + ")"
     return "error"
@@ -619,6 +626,17 @@ def ready_providers(router, skip=None, tokens=0):
     for item in candidates:
         ready.append((item[3], item[0]))
     return ready
+
+
+def live_providers(router):
+    # names of this run's engines that aren't switched off (dead key, no credits, daily allowance used)
+    now = time.time()
+    names = []
+    with router["lock"]:
+        for provider in router["providers"]:
+            if not is_switched_off(router, provider["name"], now):
+                names.append(provider["name"])
+    return names
 
 
 def everyone_disabled(router):
@@ -783,6 +801,11 @@ def race(router, prompt, skip=None):
                 try:
                     rows = parse_rows(text)
                 except BadOutputError as error:
+                    if info is not None and info.get("finish_reason") == "length":
+                        # say WHY it's unreadable: the engine stopped at its output limit
+                        error = BadOutputError(
+                            "answer cut off at " + name + "'s output limit (" + str(info.get("tokens_out")) + " tokens): " + str(error)
+                        )
                     # an unreadable answer usually means the chunk was too big.
                     # dont sit waiting for slower engines: hand it straight back so the
                     # pipeline splits the chunk and races the smaller pieces

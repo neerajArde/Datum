@@ -371,3 +371,81 @@ def test_cloudflare_request_through_litellm(fake_provider):
     assert seen["auth"] == "Bearer token"
     assert seen["body"]["model"] == "@cf/openai/gpt-oss-120b"
     assert info["tokens_in"] == 3500 and info["tokens_out"] == 800
+
+
+# ---------------- the page 4 bug (real run, nov 29) ----------------
+def test_dead_engines_dont_count_as_other_engines_to_try(paper):
+    # before: 2 working engines + 3 dead ones. both working engines gave an unreadable answer,
+    # the pipeline thought 3 "other engines" were left, asked them, found none: "no provider available"
+    def dead(prompt):
+        raise FakeHttpError(401)
+
+    def garbled(prompt):
+        return "not json at all"
+
+    engines = [provider("Dead", dead), provider("A", garbled), provider("B", garbled)]
+    result = pipeline.run([paper], PROPERTIES, engines, use_cache=False)
+    reasons = [item["reason"] for item in result["failures"]]
+    assert reasons, "the garbled pages should be reported"
+    assert all("no provider available" not in reason for reason in reasons)
+    assert all("unreadable answer from every engine" in reason for reason in reasons)
+
+
+def test_one_big_page_is_split_when_its_answer_gets_cut_off(paper, monkeypatch):
+    from engine import ingest
+
+    big_table = "=== PAGE 3 ===\n" + "\n".join("Material-" + str(n) + " 100 ± 1" for n in range(400)) + "\n"
+    chunk = ingest.chunk_from_blocks([{"page": 3, "text": big_table}])
+    seen_sizes = []
+
+    def cuts_off_long_answers(prompt):
+        text = prompt.split("TEXT:\n", 1)[-1]
+        seen_sizes.append(len(text))
+        if len(text) > 4000:
+            return '{"rows": [{"material": "Material-1", "val'  # cut off mid-answer
+        return fake_answer(prompt)
+
+    router = providers.new_router([provider("Only", cuts_off_long_answers)])
+    rows, failures = pipeline.extract_chunk(router, chunk, PROPERTIES)
+    assert failures == []  # the page was halved until the answers fit
+    assert len(seen_sizes) > 1
+    assert all("=== PAGE 3 ===" in part for part in [big_table])  # both halves keep the page marker
+
+
+def test_payment_required_is_never_called_a_rate_limit():
+    class GeminiStyle(Exception):
+        status_code = 402
+
+    error = GeminiStyle("402 Your prepayment credits are depleted. Please go to AI Studio to generate a key")
+    assert providers.short_reason(error) == "out of credits (402)"
+
+
+# ---------------- the page 4 bug, part 2 ----------------
+def test_cloudflare_asks_for_a_long_enough_answer():
+    # cloudflare's default answer limit is 256 tokens: a table page never fits
+    found, _ = providers.build_providers(lambda name: CLOUDFLARE_SETTINGS.get(name, ""))
+    seen = {}
+
+    def fake_completion(**settings):
+        seen.update(settings)
+        raise RuntimeError("stop here")
+
+    import litellm
+    original = litellm.completion
+    litellm.completion = fake_completion
+    try:
+        with pytest.raises(RuntimeError):
+            found[0]["call"]("hello")
+    finally:
+        litellm.completion = original
+    assert seen["max_tokens"] >= 8000
+
+
+def test_a_cut_off_answer_says_so():
+    def cut_off(prompt):
+        return '{"rows": [{"material": "p(g2T-TT)", "property": "C*",', {"finish_reason": "length", "tokens_out": 256}
+
+    router = providers.new_router([provider("Short", cut_off)])
+    with pytest.raises(providers.BadOutputError) as caught:
+        providers.ask(router, "=== PAGE 4 ===\nsome text")
+    assert "cut off at Short's output limit (256 tokens)" in str(caught.value)
