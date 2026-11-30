@@ -8,8 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from engine import pipeline, suggest
+from engine.providers import new_gateway
 
-from .models import Row, Run
+from .models import Row, Run, RunStats
 from .store import Store
 
 log = logging.getLogger("datum.runner")
@@ -27,6 +28,9 @@ class Runner:
         # a small pool of worker threads: at most `max_parallel` extractions run at once,
         # the rest wait their turn (status "queued")
         self.pool = ThreadPoolExecutor(max_workers=max_parallel, thread_name_prefix="datum-run")
+        # ONE gateway for the whole server: every run (and every suggestion request) shares the
+        # same cooldowns and rate-limit budgets, because the limits belong to the api keys, not to a run
+        self.gateway = new_gateway()
 
     def start(self, paper_ids: list[str], properties: str) -> Run:
         run = self.store.new_run()
@@ -51,21 +55,23 @@ class Runner:
             # empty properties = "extract everything the papers report": ask for suggestions first
             if properties.strip() == "":
                 on_stage("ingest", "Finding the properties your papers report")
-                found = suggest.suggest({p["name"]: p["bytes"] for p in papers}, providers)
+                found = suggest.suggest({p["name"]: p["bytes"] for p in papers}, providers, gateway=self.gateway)
                 names = [item["name"] for item in found["items"]]
                 if not names:
                     self._fail(run_id, "Couldn't find any reported properties. Type the ones you want.")
                     return
                 properties = ", ".join(names)
 
-            result = pipeline.run(papers, properties, providers, on_stage=on_stage)
+            result = pipeline.run(papers, properties, providers, on_stage=on_stage, gateway=self.gateway)
 
             rows = [to_api_row(run_id, index, raw) for index, raw in enumerate(result["rows"])]
             failures = [f"{f['paper']}, pages {', '.join(str(p) for p in f['pages'])}: {f['reason']}" for f in result["failures"]]
             detail = f"{plural(len(rows), 'value')} from {plural(len(papers), 'paper')}"
             if failures:
                 detail += f" · {plural(len(failures), 'part')} couldn't be read"
-            self.store.update_run(run_id, status="done", stage="assemble", detail=detail, rows=rows, failures=failures)
+            self.store.update_run(
+                run_id, status="done", stage="assemble", detail=detail, rows=rows, failures=failures, stats=to_run_stats(result["stats"])
+            )
         except Exception:
             # never let a crash leave a run stuck on "running": record it as failed, and log the details
             log.exception("run %s failed", run_id)
@@ -73,6 +79,26 @@ class Runner:
 
     def _fail(self, run_id: str, message: str) -> None:
         self.store.update_run(run_id, status="failed", detail=message)
+
+
+def to_run_stats(stats: dict) -> RunStats:
+    """The engine's stats dict -> the API's efficiency report."""
+    return RunStats(
+        seconds=stats.get("seconds", 0),
+        papers=stats.get("papers", 0),
+        pages_total=stats.get("pages_total", 0),
+        pages_sent=stats.get("pages_sent", 0),
+        papers_from_cache=stats.get("papers_from_cache", 0),
+        ai_calls=sum(stats.get("calls_by_provider", {}).values()),
+        failed_calls=stats.get("failed_calls", 0),
+        rate_limited=stats.get("rate_limited", 0),
+        hedges=stats.get("hedges", 0),
+        tokens_in=stats.get("tokens_in", 0),
+        tokens_out=stats.get("tokens_out", 0),
+        waited_seconds=stats.get("waited_seconds", 0),
+        calls_by_engine={name: count for name, count in stats.get("calls_by_provider", {}).items() if count > 0},
+        engines_off=dict(stats.get("disabled_providers", {})),
+    )
 
 
 def plural(count: int, word: str) -> str:

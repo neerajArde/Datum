@@ -30,13 +30,21 @@ docs/          the v1 landing page (GitHub Pages)
 ```
 PDFs → 1 Ingest → 2 Filter + chunk → 3 Extract (parallel) → 4 Verify → 5 Table / CSV / evidence viewer
                                           │
-                                   provider router
-                              Gemini → Claude → OpenAI
+                          Datum router (budgets, hedging, cooldowns)
+                                          │
+           LiteLLM transport → Claude · OpenAI · Cerebras · Groq · Cloudflare Workers AI · Gemini
 ```
 
 1. **Ingest** (`engine/ingest.py`): reads each PDF page by page and fingerprints it by content.
 2. **Filter + chunk** (`engine/ingest.py`): skips pages that never mention a target property (references, acknowledgements) and groups the rest a few pages per AI call, with `=== PAGE n ===` markers.
-3. **Extract** (`engine/pipeline.py`, `engine/providers.py`, `engine/prompt.py`): runs chunks from all papers in parallel. The router tries Gemini first. If a provider is busy (429/503/timeout), it cools down and the router hops to the next. If a provider is broken (bad key or model), it's switched off for the run. If an answer gets cut off, the chunk is split in half and retried.
+3. **Extract** (`engine/pipeline.py`, `engine/providers.py`, `engine/prompt.py`): runs chunks from all papers in parallel. LiteLLM is only the transport (one client for every provider, its own retries switched off); every decision is Datum's router:
+   - **budgets:** a token bucket per provider (requests and tokens per minute) so calls wait for room instead of hitting 429s. Limits start from settings (e.g. `GROQ_TPM`) and are corrected by the rate-limit headers providers send back.
+   - **routing:** the provider with room and the fewest calls in flight goes first; a slow call gets a backup (hedge) at another provider with spare room.
+   - **daily allowances:** Cloudflare's free tier is 10,000 "neurons" a day (its compute unit, priced per model). Datum converts each call's tokens into neurons and stops using Cloudflare until 00:00 UTC once the allowance is used. Any provider can get a daily token cap too (e.g. `GROQ_TPD=200000`).
+   - **failures:** busy providers cool down, broken ones (bad key, no credits) are switched off for 10 minutes. One gateway is shared by every run on the API server.
+   - **bad answers:** a cut-off answer splits the chunk in half; an unreadable one goes to a different engine.
+
+   Every run reports its time, AI calls, rate limits and tokens. To compare setups on real papers: `python -m engine.benchmark papers/ --properties "..." --arms default,low-effort,20b`.
 4. **Verify** (`engine/verify.py`, `engine/units.py`): no LLM here. It checks that the evidence exists in the paper (fixing wrong page numbers), that the value is inside the evidence, the material, unit and origin, and converts units to a standard form.
 5. **Results** (`app.py`, `engine/highlight.py`, `engine/evaluate.py`): a filterable table, click-to-source page highlighting, CSV export, and an accuracy check against a hand-made answer key.
 
@@ -68,6 +76,8 @@ pip install -r requirements.txt
 export CEREBRAS_API_KEY="..."        # free, very fast (cloud.cerebras.ai)
 export GEMINI_API_KEY="..."          # free tier (Google AI Studio)
 export GROQ_API_KEY="..."            # free, fast (console.groq.com)
+export CLOUDFLARE_API_TOKEN="..."    # free daily allowance (Workers AI); also needs:
+export CLOUDFLARE_ACCOUNT_ID="..."   #   your Cloudflare account id
 export ANTHROPIC_API_KEY="..."       # paid backup (console.anthropic.com)
 export OPENAI_API_KEY="..."          # paid backup (platform.openai.com)
 python -m streamlit run app.py

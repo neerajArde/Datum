@@ -1,8 +1,9 @@
 streamlit>=1.50
 pymupdf>=1.24
-google-genai>=1.30
-anthropic>=0.40
-openai>=1.50
+# one client for every AI provider. pinned to an exact, reviewed version on purpose:
+# litellm's release pipeline was hijacked in march 2026 (a malicious 1.82.8 stole api keys),
+# so we only upgrade deliberately, after checking the release
+litellm==1.108.9
 rapidfuzz>=3.0
 pandas>=2.0
 pytest>=8.0

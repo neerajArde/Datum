@@ -17,6 +17,7 @@ import TriageBar from "./TriageBar";
 import ExportBar from "./ExportBar";
 import Composer from "./Composer";
 import PipelineBar from "./PipelineBar";
+import RunReport from "./RunReport";
 import EvidencePanel from "./EvidencePanel";
 import ResultsTable from "./ResultsTable";
 import Button from "./ui/Button";
@@ -99,6 +100,9 @@ export default function Workspace({ thread, onChange, onPapersChange, onRetryUpl
 
       {/* progress, from the moment Extract is clicked. Retry only makes sense if the papers are still there */}
       {run !== null && <PipelineBar run={run} onRetry={allUploaded(thread.papers) ? extract : undefined} />}
+
+      {/* where the time and tokens went */}
+      {run?.status === "done" && run.stats && <RunReport stats={run.stats} />}
 
       {/* some parts of the papers couldn't be read (the rest of the results are still fine) */}
       {run?.status === "done" && run.failures.length > 0 && (

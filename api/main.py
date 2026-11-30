@@ -79,7 +79,7 @@ def create_app(store: Store | None = None, providers_factory: ProvidersFactory |
         providers, _notes = providers_factory()
         if not providers:
             raise HTTPException(status_code=503, detail="No AI engine is set up on the server.")
-        found = suggest.suggest({p.name: store.paper_bytes(p.id) for p in papers}, providers)
+        found = suggest.suggest({p.name: store.paper_bytes(p.id) for p in papers}, providers, gateway=runner.gateway)
         return SuggestResponse(items=[Suggestion(**item) for item in found["items"]], failures=found["failures"])
 
     @app.post("/runs", response_model=Run, status_code=202)

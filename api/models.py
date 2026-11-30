@@ -38,6 +38,25 @@ class Row(BaseModel):
     provider: str
 
 
+class RunStats(BaseModel):
+    """Where a finished run's time and tokens went (the efficiency report)."""
+
+    seconds: float  # wall-clock time of the whole run
+    papers: int
+    pages_total: int
+    pages_sent: int  # pages that mentioned the properties and were sent to the AI
+    papers_from_cache: int  # papers read before: no AI calls needed
+    ai_calls: int  # answers used
+    failed_calls: int  # calls that errored (rate limited, busy, bad key...)
+    rate_limited: int  # how many of those were 429s
+    hedges: int  # backups started because a call was slow
+    tokens_in: int
+    tokens_out: int
+    waited_seconds: float  # total time calls waited for room in a rate-limit budget
+    calls_by_engine: dict[str, int]
+    engines_off: dict[str, str]  # engines switched off, and why (e.g. a rejected key)
+
+
 class Run(BaseModel):
     """One extraction run. The frontend asks for this every second to move the pipeline bar."""
 
@@ -47,6 +66,7 @@ class Run(BaseModel):
     detail: str
     rows: list[Row] = []
     failures: list[str] = []  # parts of papers that couldn't be read, in plain English
+    stats: RunStats | None = None  # filled in when the run is done
 
 
 class Paper(BaseModel):

@@ -97,7 +97,7 @@ def suggest_for_paper(router, name, paper_bytes, use_cache=True):
     return kept, ""
 
 
-def suggest(papers, providers, use_cache=True):
+def suggest(papers, providers, use_cache=True, gateway=None):
     # papers: {name: pdf bytes}. returns {"items": [...], "failures": [...], "papers": [...]}
     # each item: {"name", "unit", "papers": [paper names that report it]}
     names = list(papers.keys())[:MAX_PAPERS]
@@ -105,7 +105,7 @@ def suggest(papers, providers, use_cache=True):
     if len(names) == 0 or len(providers) == 0:
         return result
 
-    router = new_router(providers)
+    router = new_router(providers, gateway)
     with ThreadPoolExecutor(max_workers=min(4, len(names))) as pool:
         futures = []
         for name in names:
