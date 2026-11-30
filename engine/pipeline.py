@@ -85,12 +85,13 @@ STAGES = ["ingest", "filter", "extract", "verify", "assemble"]
 
 
 def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
-        filter_pages=True, use_cache=True, on_progress=None, on_stage=None):
+        filter_pages=True, use_cache=True, on_progress=None, on_stage=None, gateway=None):
     # papers: list of {"name": file name, "bytes": pdf bytes}
+    # gateway: routing state shared with other runs (see providers.new_gateway). None = a fresh one
     # on_progress(done, total, message): called from THIS thread, safe for streamlit
     # on_stage(stage, detail): called when a stage starts or makes progress (see STAGES)
     start_time = time.time()
-    router = new_router(providers)
+    router = new_router(providers, gateway)
     words = property_words(target_properties)
 
     def stage(name, detail):
@@ -220,6 +221,27 @@ def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
     stats["disabled_providers"] = dict(router["disabled"])
     stats["call_log"] = list(router["log"])
     stats["seconds"] = round(time.time() - start_time, 1)
+
+    # the efficiency report: where did the time and tokens go?
+    tokens_in = 0
+    tokens_out = 0
+    rate_limited = 0
+    failed = 0
+    waited = 0.0
+    for entry in stats["call_log"]:
+        tokens_in = tokens_in + (entry.get("tokens_in") or 0)
+        tokens_out = tokens_out + (entry.get("tokens_out") or 0)
+        waited = waited + (entry.get("waited") or 0)
+        if entry["outcome"].startswith("rate limited"):
+            rate_limited = rate_limited + 1
+        if entry["outcome"] not in ["answered", "unreadable answer"]:
+            failed = failed + 1
+    stats["tokens_in"] = tokens_in
+    stats["tokens_out"] = tokens_out
+    stats["rate_limited"] = rate_limited
+    stats["failed_calls"] = failed
+    stats["hedges"] = router["hedges"]
+    stats["waited_seconds"] = round(waited, 1)
 
     result = {}
     result["rows"] = table

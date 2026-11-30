@@ -36,6 +36,24 @@ export type Row = {
 // The five pipeline stages, in order. Drives the PipelineBar.
 export type Stage = "ingest" | "filter" | "extract" | "verify" | "assemble";
 
+// Where a finished run's time and tokens went (same fields as RunStats in api/models.py).
+export type RunStats = {
+  seconds: number;
+  papers: number;
+  pages_total: number;
+  pages_sent: number; // pages that mentioned the properties and were sent to the AI
+  papers_from_cache: number; // read before: no AI calls needed
+  ai_calls: number;
+  failed_calls: number;
+  rate_limited: number; // how many failed calls were 429 "too many requests"
+  hedges: number; // backups started because a call was slow
+  tokens_in: number;
+  tokens_out: number;
+  waited_seconds: number; // time spent waiting for room in a rate-limit budget
+  calls_by_engine: Record<string, number>;
+  engines_off: Record<string, string>; // engine -> why it was switched off
+};
+
 // One extraction run: what the frontend polls while the pipeline works.
 export type Run = {
   id: string;
@@ -44,4 +62,5 @@ export type Run = {
   detail: string; // e.g. "Extracting values · 2 of 3 parts"
   rows: Row[]; // filled in when status is "done"
   failures: string[]; // parts of papers that couldn't be read, in plain English
+  stats?: RunStats | null; // filled in when the run is done
 };

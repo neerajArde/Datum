@@ -5,3 +5,5 @@
 pythonpath = ["."]
 # where the tests live
 testpaths = ["engine/tests", "tests", "api/tests"]
+# litellm warns about an asyncio detail inside its own code; not ours to fix
+filterwarnings = ["ignore::DeprecationWarning:litellm.*"]

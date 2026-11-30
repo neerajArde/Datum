@@ -123,6 +123,12 @@ def test_run_lifecycle(client):
     assert row["status"] == "verified"
     assert isinstance(row["checks"], list)
     assert row["id"] == f"{run['id']}-0"
+    # the efficiency report
+    stats = run["stats"]
+    assert stats["ai_calls"] >= 1
+    assert stats["calls_by_engine"] == {"Fake": stats["ai_calls"]}
+    assert stats["rate_limited"] == 0
+    assert stats["pages_sent"] < stats["pages_total"]  # the filter skipped pages without the property
 
 
 def test_empty_properties_uses_suggestions(client):
