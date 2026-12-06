@@ -1,23 +1,31 @@
 # pipeline.py
-# runs the whole thing:  pdfs -> pages -> chunks -> llm (in parallel) -> verify -> table
+# runs the whole thing:  pdfs -> pages -> (whole pdf, or text chunks) -> llm (in parallel) -> verify -> table
 #
-# speed comes from two ideas:
-#   1. fewer calls: a few pages per llm call instead of one call per page
-#   2. parallel calls: several chunks (from several papers) are sent at the same time
-# so 20 papers dont take 20x as long as 1 paper.
+# two ways to read a paper:
+#   whole-pdf mode: an engine that can SEE pdfs (gemini) gets the entire paper in ONE call.
+#                   it reads tables as tables, and a page costs it only 258 tokens
+#   text mode:      the pdf's text is filtered and cut into chunks of a few pages, one call each,
+#                   run in parallel across engines. used when no pdf engine is available,
+#                   when its daily allowance is used up, or when it fails on a paper
+# either way, every value is then checked against the pdf's text in plain code (verify).
 
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import cache
 from .ingest import can_split, fingerprint, make_chunks, property_words, read_pages, split_chunk, split_page
-from .prompt import build_prompt
-from .providers import AllProvidersFailed, BadOutputError, ask, live_providers, new_router
+from .prompt import build_pdf_prompt, build_prompt
+from .providers import PDF_ROUNDS, AllProvidersFailed, BadOutputError, ask, live_providers, new_gateway, new_router
 from .schema import clean_llm_row
 from .text_tools import normalize
 from .verify import verify_row
 
 DEFAULT_WORKERS = 4
+
+# whole-pdf mode only for pdfs up to this size (they're sent inside the request itself)
+MAX_WHOLE_PDF_BYTES = 20 * 1024 * 1024
+# what one page costs a pdf-reading engine, in tokens (gemini's documented number)
+TOKENS_PER_PDF_PAGE = 258
 
 
 def failure(chunk, reason):
@@ -57,12 +65,45 @@ def extract_chunk(router, chunk, target_properties, skip=None):
     except AllProvidersFailed as error:
         return [], [failure(chunk, "all providers failed: " + str(error))]
 
+    return clean_rows(rows, provider_name), []
+
+
+def clean_rows(rows, provider_name):
     cleaned = []
     for raw in rows:
         row = clean_llm_row(raw)
         row["provider"] = provider_name
         cleaned.append(row)
-    return cleaned, []
+    return cleaned
+
+
+def extract_whole_paper(pdf_router, text_router, paper_bytes, info, words, target_properties, filter_pages):
+    # one call with the whole pdf. if that fails (allowance used up, cut-off answer, engine down),
+    # fall back to text mode for this paper so it still gets read.
+    # returns (raw rows, failures, how it was read: "pdf" or "text")
+    pages = info["pages"]
+    try:
+        prompt = build_pdf_prompt(target_properties)
+        rows, provider_name = ask(
+            pdf_router, prompt, attachment=paper_bytes, extra_tokens=TOKENS_PER_PDF_PAGE * len(pages), rounds=PDF_ROUNDS
+        )
+        return clean_rows(rows, provider_name), [], "pdf"
+    except (AllProvidersFailed, BadOutputError):
+        pass
+
+    if len(text_router["providers"]) == 0:
+        chunk = {"pages": [page["page"] for page in pages]}
+        return [], [failure(chunk, "the pdf engine failed and no text engine is set up")], "text"
+
+    chunks, pages_kept = make_chunks(pages, words, filter_pages)
+    info["pages_sent"] = pages_kept
+    rows = []
+    failures = []
+    for chunk in chunks:
+        chunk_rows, chunk_failures = extract_chunk(text_router, chunk, target_properties)
+        rows.extend(chunk_rows)
+        failures.extend(chunk_failures)
+    return rows, failures, "text"
 
 
 def remove_duplicates(rows):
@@ -97,7 +138,16 @@ def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
     # on_progress(done, total, message): called from THIS thread, safe for streamlit
     # on_stage(stage, detail): called when a stage starts or makes progress (see STAGES)
     start_time = time.time()
-    router = new_router(providers, gateway)
+    if gateway is None:
+        gateway = new_gateway()
+    # engines that read whole pdfs get whole papers; the rest get text chunks.
+    # (pdf engines are kept OFF text chunks while others exist: their small daily allowance is for whole papers)
+    pdf_providers = [provider for provider in providers if provider.get("reads_pdf")]
+    text_providers = [provider for provider in providers if not provider.get("reads_pdf")]
+    if len(text_providers) == 0:
+        text_providers = providers
+    router = new_router(text_providers, gateway)
+    pdf_router = new_router(pdf_providers, gateway) if pdf_providers else None
     words = property_words(target_properties)
 
     def stage(name, detail):
@@ -113,7 +163,10 @@ def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
         info = {}
         info["name"] = paper["name"]
         info["pages"] = read_pages(paper["bytes"])
-        info["cache_key"] = cache.cache_key(fingerprint(paper["bytes"]), target_properties, filter_pages)
+        info["whole_pdf"] = pdf_router is not None and len(paper["bytes"]) <= MAX_WHOLE_PDF_BYTES
+        info["fingerprint"] = fingerprint(paper["bytes"])
+        mode = "pdf" if info["whole_pdf"] else ""
+        info["cache_key"] = cache.cache_key(info["fingerprint"], target_properties, filter_pages, mode)
         info["raw_rows"] = []
         info["failures"] = []
         info["pages_sent"] = 0
@@ -134,6 +187,13 @@ def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
     for paper_index in range(len(infos)):
         info = infos[paper_index]
         if info["from_cache"]:
+            continue
+        if info["whole_pdf"]:
+            # the whole paper goes in one call: nothing to filter or cut
+            info["pages_sent"] = len(info["pages"])
+            pages_total = pages_total + len(info["pages"])
+            pages_kept_total = pages_kept_total + len(info["pages"])
+            jobs.append((paper_index, None))
             continue
         stage("filter", "Finding relevant pages in " + info["name"])
         chunks, pages_kept = make_chunks(info["pages"], words, filter_pages)
@@ -166,7 +226,13 @@ def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
             with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
                 future_to_job = {}
                 for paper_index, chunk in jobs:
-                    future = pool.submit(extract_chunk, router, chunk, target_properties)
+                    if chunk is None:
+                        future = pool.submit(
+                            extract_whole_paper, pdf_router, router, papers[paper_index]["bytes"],
+                            infos[paper_index], words, target_properties, filter_pages,
+                        )
+                    else:
+                        future = pool.submit(extract_chunk, router, chunk, target_properties)
                     future_to_job[future] = (paper_index, chunk)
 
                 # as_completed hands us each job the moment it finishes
@@ -174,18 +240,26 @@ def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
                     paper_index, chunk = future_to_job[future]
                     info = infos[paper_index]
                     try:
-                        rows, failures = future.result()
+                        if chunk is None:
+                            rows, failures, read_as = future.result()
+                            if read_as == "text":
+                                # it fell back to text mode: cache it as a text-mode answer
+                                info["whole_pdf"] = False
+                                info["cache_key"] = cache.cache_key(info["fingerprint"], target_properties, filter_pages)
+                        else:
+                            rows, failures = future.result()
                     except Exception as error:
                         rows = []
-                        failures = [failure(chunk, "unexpected error: " + str(error))]
+                        whole = {"pages": [page["page"] for page in info["pages"]]}
+                        failures = [failure(chunk or whole, "unexpected error: " + str(error))]
                     info["raw_rows"].extend(rows)
                     info["failures"].extend(failures)
 
                     done = done + 1
                     stage("extract", "Extracting values · " + str(done) + " of " + str(total) + " parts")
                     if on_progress is not None:
-                        message = info["name"] + " · pages " + ", ".join(str(p) for p in chunk["pages"])
-                        on_progress(done, total, message)
+                        where = "whole paper" if chunk is None else "pages " + ", ".join(str(p) for p in chunk["pages"])
+                        on_progress(done, total, info["name"] + " · " + where)
 
     # save answers for papers that fully succeeded (so next time is instant)
     for info in infos:
@@ -223,9 +297,19 @@ def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
     stats["pages_sent"] = sum(info["pages_sent"] for info in infos)
     stats["papers_from_cache"] = sum(1 for info in infos if info["from_cache"])
     stats["llm_jobs"] = total
-    stats["calls_by_provider"] = dict(router["calls"])
+    # both routers (text chunks + whole pdfs) share one gateway; add up their reports
+    calls = dict(router["calls"])
+    log = list(router["log"])
+    hedges = router["hedges"]
+    if pdf_router is not None:
+        for name in pdf_router["calls"]:
+            calls[name] = calls.get(name, 0) + pdf_router["calls"][name]
+        log = log + list(pdf_router["log"])
+        hedges = hedges + pdf_router["hedges"]
+    stats["calls_by_provider"] = calls
     stats["disabled_providers"] = dict(router["disabled"])
-    stats["call_log"] = list(router["log"])
+    stats["call_log"] = log
+    stats["papers_whole_pdf"] = sum(1 for info in infos if info.get("whole_pdf") and not info["from_cache"])
     stats["seconds"] = round(time.time() - start_time, 1)
 
     # the efficiency report: where did the time and tokens go?
@@ -246,7 +330,7 @@ def run(papers, target_properties, providers, workers=DEFAULT_WORKERS,
     stats["tokens_out"] = tokens_out
     stats["rate_limited"] = rate_limited
     stats["failed_calls"] = failed
-    stats["hedges"] = router["hedges"]
+    stats["hedges"] = hedges
     stats["waited_seconds"] = round(waited, 1)
 
     result = {}

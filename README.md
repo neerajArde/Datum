@@ -28,7 +28,7 @@ docs/          the v1 landing page (GitHub Pages)
 ## How it works
 
 ```
-PDFs → 1 Ingest → 2 Filter + chunk → 3 Extract (parallel) → 4 Verify → 5 Table / CSV / evidence viewer
+PDFs → 1 Ingest → 2 Whole PDF (Gemini) or Filter + chunk → 3 Extract (parallel) → 4 Verify → 5 Table / CSV / evidence viewer
                                           │
                           Datum router (budgets, hedging, cooldowns)
                                           │
@@ -37,7 +37,7 @@ PDFs → 1 Ingest → 2 Filter + chunk → 3 Extract (parallel) → 4 Verify →
 
 1. **Ingest** (`engine/ingest.py`): reads each PDF page by page and fingerprints it by content.
 2. **Filter + chunk** (`engine/ingest.py`): skips pages that never mention a target property (references, acknowledgements) and groups the rest a few pages per AI call, with `=== PAGE n ===` markers.
-3. **Extract** (`engine/pipeline.py`, `engine/providers.py`, `engine/prompt.py`): runs chunks from all papers in parallel. LiteLLM is only the transport (one client for every provider, its own retries switched off); every decision is Datum's router:
+3. **Extract** (`engine/pipeline.py`, `engine/providers.py`, `engine/prompt.py`): **whole-PDF mode first.** If Gemini is set up, each paper goes to it as the actual PDF in one call: it reads tables visually, and a page costs about 258 tokens. Datum uses `gemini-3.5-flash-lite` (a 7-page paper in about 6 seconds; free tier about 500 requests a day), so papers past that, or papers it fails on, are read in text mode instead (set `DATUM_WHOLE_PDF=0` to always use text mode). **Text mode:** runs chunks from all papers in parallel. LiteLLM is only the transport (one client for every provider, its own retries switched off); every decision is Datum's router:
    - **budgets:** a token bucket per provider (requests and tokens per minute) so calls wait for room instead of hitting 429s. Limits start from settings (e.g. `GROQ_TPM`) and are corrected by the rate-limit headers providers send back.
    - **routing:** the provider with room and the fewest calls in flight goes first; a slow call gets a backup (hedge) at another provider with spare room.
    - **daily allowances:** Cloudflare's free tier is 10,000 "neurons" a day (its compute unit, priced per model). Datum converts each call's tokens into neurons and stops using Cloudflare until 00:00 UTC once the allowance is used. Any provider can get a daily token cap too (e.g. `GROQ_TPD=200000`).

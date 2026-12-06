@@ -105,7 +105,9 @@ def suggest(papers, providers, use_cache=True, gateway=None):
     if len(names) == 0 or len(providers) == 0:
         return result
 
-    router = new_router(providers, gateway)
+    # pdf-reading engines (gemini) have a small daily allowance: keep it for whole papers
+    text_providers = [provider for provider in providers if not provider.get("reads_pdf")]
+    router = new_router(text_providers or providers, gateway)
     with ThreadPoolExecutor(max_workers=min(4, len(names))) as pool:
         futures = []
         for name in names:

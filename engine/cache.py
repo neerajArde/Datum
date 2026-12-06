@@ -19,14 +19,17 @@ from .text_tools import normalize
 CACHE_DIR = os.environ.get("DATUM_CACHE_DIR", ".datum_cache")
 
 
-def cache_key(paper_fingerprint, target_properties, filter_pages):
+def cache_key(paper_fingerprint, target_properties, filter_pages, mode=""):
     # the answer depends on: which paper, which properties, the prompt version,
-    # and whether we scanned every page. change any of those = new key
+    # whether we scanned every page, and how it was read (mode "pdf" = the whole pdf in one call).
+    # change any of those = new key
     recipe = ""
     recipe = recipe + paper_fingerprint + "|"
     recipe = recipe + normalize(target_properties) + "|"
     recipe = recipe + PROMPT_VERSION + "|"
     recipe = recipe + str(filter_pages)
+    if mode:
+        recipe = recipe + "|" + mode
     return hashlib.sha256(recipe.encode("utf-8")).hexdigest()[:24]
 
 

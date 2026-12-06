@@ -23,6 +23,8 @@ from .providers import build_providers, new_gateway
 # each arm = settings changed for that setup. everything else stays the same.
 ARMS = {
     "default": {},
+    # whole-pdf mode off: every engine reads text chunks (how datum worked before gemini read pdfs)
+    "chunks-only": {"DATUM_WHOLE_PDF": "0"},
     # no budgets: find the rate limits by crashing into them (how datum worked before)
     "no-throttle": {"DATUM_THROTTLE": "0"},
     # gpt-oss models "think" less before answering
